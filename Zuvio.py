@@ -26,6 +26,7 @@ from selenium.common.exceptions import (
 )
 from webdriver_manager.chrome import ChromeDriverManager
 from selenium.webdriver.chrome.service import Service
+from urllib3.exceptions import HTTPError
 
 try:
     import winsound
@@ -60,6 +61,13 @@ LOG_FILE_PATH = os.path.join(BASE_DIR, 'zuvio_bot.log')
 URI = "https://irs.zuvio.com.tw/student5/irs/rollcall/{}"
 QUESTION_URI = "https://irs.zuvio.com.tw/student5/irs/clickers/{}"
 GUI_LOG_QUEUE = None  # 用於與 GUI 執行緒通訊的日誌佇列
+BLOCKED_BROWSER_URLS = [
+    "*://*.doubleclick.net/*",
+    "*://*.googleadservices.com/*",
+    "*://*.google-analytics.com/*",
+    "*://*.googlesyndication.com/*",
+    "*://*.googletagmanager.com/*",
+]
 
 
 # ──────────────────────────────────────────────
@@ -241,7 +249,11 @@ def build_driver(lat: float = None, lon: float = None) -> webdriver.Chrome:
     options.add_argument('--disable-dev-shm-usage')
     options.add_argument('--disable-gpu')
     options.add_argument('--disable-software-rasterizer')
-    options.add_argument('--window-size=1920,1080')
+    options.add_argument('--window-size=1024,768')
+    options.add_argument('--disable-component-update')
+    options.add_argument('--disable-extensions')
+    options.add_argument('--disable-notifications')
+    options.add_argument('--disable-translate')
     options.add_argument('--disable-blink-features=AutomationControlled')
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option('useAutomationExtension', False)
@@ -290,8 +302,14 @@ def build_driver(lat: float = None, lon: float = None) -> webdriver.Chrome:
         )
         raise RuntimeError(error_msg)
 
+    driver.set_page_load_timeout(45)
+    driver.set_script_timeout(30)
     driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
         "source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+    })
+    driver.execute_cdp_cmd("Network.enable", {})
+    driver.execute_cdp_cmd("Network.setBlockedURLs", {
+        "urls": BLOCKED_BROWSER_URLS
     })
 
     if lat is not None and lon is not None:
@@ -344,6 +362,10 @@ class ZuvioBot:
     # ── 驅動管理 ────────────────────────────────
     def start_driver(self):
         """建立新的 driver 與 WebDriverWait，若啟用 GPS 則傳入模擬座標。"""
+        if self.driver:
+            log("[驅動] 偵測到既有 Chrome，先關閉以避免重複佔用記憶體。")
+            self.stop_driver()
+
         log("[驅動] 正在啟動 Chrome...")
         lat, lon = None, None
         cfg = self.load_config()
@@ -585,12 +607,7 @@ class ZuvioBot:
             log(">>> [成功] 登入成功！")
         else:
             log(">>> [失敗] 登入失敗，可能是帳密錯誤或觸發驗證碼。", level='error')
-            if not self.status_cb:
-                if os.path.exists(self.config_file):
-                    os.remove(self.config_file)
-                sys.exit(1)
-            else:
-                raise Exception("登入失敗，請確認帳密。")
+            raise RuntimeError("登入失敗，請確認帳密或稍後重試。")
 
     # ── 取得課程 ─────────────────────────────────
     def get_courses(self) -> dict:
@@ -797,12 +814,16 @@ class ZuvioBot:
                     )
 
                     if consecutive_driver_errors >= 5:
-                        log("[致命] 連續 5 次驅動錯誤，提前結束本日監控。", level='critical')
+                        log("[驅動] 連續 5 次驅動錯誤，重新啟動瀏覽器。", level='error')
                         self.notify(
-                            "🛑 Zuvio Bot 本日監控中止\n"
-                            "連續驅動錯誤次數過多，明日將自動重啟。"
+                            "⚠️ Zuvio Bot 正在恢復監控\n"
+                            "連續驅動錯誤次數過多，即將重新啟動瀏覽器。"
                         )
                         return
+
+                except (HTTPError, OSError):
+                    # ChromeDriver 的連線錯誤不屬於 WebDriverException。
+                    raise
 
                 except Exception as e:
                     tb = traceback.format_exc()
@@ -815,6 +836,7 @@ class ZuvioBot:
                     self.suggest_unanswered_question(c_id, c_name)
                 except WebDriverException as e:
                     log(f"[AI] {c_name} 題目頁讀取失敗：{e}", level='warning')
+                    raise
 
                 if self.sleep_interruptible(2):
                     return
@@ -823,71 +845,50 @@ class ZuvioBot:
                 return
 
     # ── GUI 模式背景執行主迴圈 ────────────────────
+    def run_monitoring_loop(self):
+        """監控時段內發生錯誤時，清理瀏覽器並重新登入，不等待隔天。"""
+        while not self.stop_event.is_set():
+            if not self.is_active_time():
+                self.sleep_until_next_window()
+                continue
+
+            try:
+                cfg = self.load_config()
+                self.update_status("🔵 啟動 Chrome 中...")
+                self.start_driver()
+                self.update_status("🟡 登入 Zuvio 中...")
+                self.login(cfg['user'], cfg['pass'])
+                if self.stop_event.is_set():
+                    break
+                course_list = self.get_courses()
+                self.monitored_course_ids = cfg.get('monitored_courses', None)
+                self.update_courses(course_list)
+                monitored_names = [
+                    name for c_id, name in course_list.items()
+                    if self.monitored_course_ids is None or c_id in self.monitored_course_ids
+                ]
+                for name in monitored_names:
+                    log(f"  • 鎖定監控中: {name}")
+                self.notify_startup(monitored_names)
+                self.update_status("🟢 監控中")
+                self.run_session(course_list)
+            except Exception as e:
+                log(f"[恢復] 監控發生錯誤（{type(e).__name__}），30 秒後重新啟動瀏覽器。", level='error')
+                self.update_status("⚠️ 正在恢復監控...")
+            finally:
+                self.stop_driver()
+
+            if not self.stop_event.is_set() and self.is_active_time():
+                if self.sleep_interruptible(30):
+                    break
+
     def run_gui_loop(self):
         """GUI 模式的背景監控執行緒入口。"""
         log("=" * 45)
         log(" Zuvio 自動點名助手 - 開始背景監控")
         log("=" * 45)
-        
-        while not self.stop_event.is_set():
-            if not self.is_active_time():
-                self.sleep_until_next_window()
-                if self.stop_event.is_set():
-                    break
-                continue
-                
-            self.update_status("🔵 啟動 Chrome 中...")
-            try:
-                self.start_driver()
-            except Exception as e:
-                log(f"[驅動] Chrome 啟動失敗：{e}", level='error')
-                self.update_status("⚠️ 啟動瀏覽器失敗")
-                self.sleep_interruptible(10)
-                continue
-                
-            try:
-                self.update_status("🟡 登入 Zuvio 中...")
-                cfg = self.load_config()
-                self.login(cfg['user'], cfg['pass'])
-                
-                if self.stop_event.is_set():
-                    break
-                    
-                self.update_status("🔵 載入課程清單...")
-                course_list = self.get_courses()
-                self.monitored_course_ids = cfg.get('monitored_courses', None)
-                self.course_gps = cfg.get('course_gps', {})
-                self.update_courses(course_list)
-                
-            except Exception as e:
-                log(f"[錯誤] 登入或取得課程失敗：{e}", level='error')
-                self.update_status("⚠️ 登入或讀取失敗")
-                self.stop_driver()
-                self.sleep_interruptible(30)
-                continue
-                
-            if self.stop_event.is_set():
-                self.stop_driver()
-                break
-                
-            # 印出監控課程
-            monitored_names = []
-            for c_id, name in course_list.items():
-                if self.monitored_course_ids is None or c_id in self.monitored_course_ids:
-                    log(f"  • 鎖定監控中: {name}")
-                    monitored_names.append(name)
-                
-            self.notify_startup(monitored_names)
-            
-            # 開始執行監控 session
-            self.update_status("🟢 監控中")
-            self.run_session(course_list)
-            
-            # 關閉瀏覽器，等待下一次排程
-            self.stop_driver()
-            
-            if self.stop_event.is_set():
-                break
+
+        self.run_monitoring_loop()
 
 
 # ──────────────────────────────────────────────
@@ -1495,35 +1496,7 @@ if __name__ == "__main__":
 
         # ── 主排程迴圈 ──────────────────────────────
         try:
-            while True:
-                # 進入時段：啟動 driver、登入、取得課程、開始監控
-                log("\n[排程] 進入監控時段，啟動 Chrome...")
-                try:
-                    bot.start_driver()
-                    bot.login(cfg['user'], cfg['pass'])
-                    course_list = bot.get_courses()
-                    bot.monitored_course_ids = cfg.get('monitored_courses', None)
-                except Exception as e:
-                    log(f"[錯誤] 啟動或登入失敗：{e}", level='error')
-                    bot.stop_driver()
-                    bot.sleep_until_next_window()
-                    continue
-
-                print()
-                monitored_names = []
-                for c_id, name in course_list.items():
-                    if bot.monitored_course_ids is None or c_id in bot.monitored_course_ids:
-                        print(f" - 鎖定監控中: {name}")
-                        monitored_names.append(name)
-
-                bot.notify_startup(monitored_names)
-
-                # 執行本日監控（直到 18:00 或發生嚴重錯誤後 return）
-                bot.run_session(course_list)
-
-                # 監控結束，關閉 driver 釋放資源，等到明天
-                bot.stop_driver()
-                bot.sleep_until_next_window()
+            bot.run_monitoring_loop()
 
         except KeyboardInterrupt:
             log("\n[結束] 收到中斷信號，程式正在關閉...")
