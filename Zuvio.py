@@ -656,6 +656,7 @@ class ZuvioBot:
                 continue
 
             self.driver.execute_script("arguments[0].click();", card)
+            normalized_title = re.sub(r'\s+', '', title)
 
             def find_matching_detail(driver):
                 elements = driver.find_elements(
@@ -666,13 +667,16 @@ class ZuvioBot:
                     element for element in elements
                     if element.is_displayed()
                     and element.text.strip()
-                    and title in element.text
+                    and normalized_title
+                    and normalized_title in re.sub(r'\s+', '', element.text)
                 ]
                 return max(matches, key=lambda element: len(element.text), default=False)
 
             try:
                 detail = WebDriverWait(self.driver, 5).until(find_matching_detail)
             except TimeoutException:
+                # 詳細頁已取代清單頁，下一輪重新載入清單後再檢查其他題目。
+                self.ai_question_retry_after[question_id] = time.time() + 300
                 log(f"[AI] 題目內容尚未載入完成，稍後重試：{title}", level='warning')
                 return None
 

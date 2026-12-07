@@ -1,6 +1,7 @@
 import json
 import unittest
 from unittest.mock import patch
+from selenium.common.exceptions import TimeoutException
 
 from Zuvio import ZuvioBot, build_ai_messages, request_ai_suggestion
 
@@ -86,10 +87,41 @@ class FakeWait:
         self.driver = driver
 
     def until(self, condition):
-        return condition(self.driver)
+        result = condition(self.driver)
+        if not result:
+            raise TimeoutException()
+        return result
 
 
 class AiAssistantTests(unittest.TestCase):
+    @patch('Zuvio.WebDriverWait', FakeWait)
+    def test_extractor_matches_title_with_different_whitespace(self):
+        card = FakeElement('期末回饋填寫請提供紀錄', 'feedback', unanswered=True)
+        detail = FakeElement('未作答\n期末回饋填寫\n請提供紀錄\n上傳圖片')
+        bot = ZuvioBot()
+        bot.driver = FakeDriver([card], detail)
+
+        self.assertEqual(
+            bot.get_unanswered_question('course-1'),
+            ('course-1:feedback', detail.text, None)
+        )
+
+    @patch('Zuvio.WebDriverWait', FakeWait)
+    @patch('Zuvio.log')
+    def test_unreadable_question_does_not_block_next_scan(self, log):
+        broken = FakeElement('Broken question', 'broken', unanswered=True)
+        active = FakeElement('Next question', 'next', unanswered=True)
+        bot = ZuvioBot()
+        bot.driver = FakeDriver([broken, active], FakeElement('Next question\nChoices'))
+
+        self.assertIsNone(bot.get_unanswered_question('course-1'))
+        self.assertEqual(
+            bot.get_unanswered_question('course-1'),
+            ('course-1:next', 'Next question\nChoices', None)
+        )
+        self.assertNotIn('course-1:broken', bot.ai_seen_questions)
+        self.assertIn('course-1:broken', bot.ai_question_retry_after)
+
     def test_build_messages_attaches_question_image(self):
         messages = build_ai_messages('Question and choices', 'image-data')
 
